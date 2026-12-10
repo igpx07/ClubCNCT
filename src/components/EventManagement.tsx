@@ -5,17 +5,19 @@ import {
   CalendarDays,
   Copy,
   Download,
+  Mail,
   MapPin,
   Pencil,
   Plus,
+  RefreshCw,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { supabase } from '../lib/supabase';
-import { eventStatus } from '../lib/data';
-import type { Club, Event } from '../types';
+import { eventStatus, safeHttpUrl } from '../lib/data';
+import type { Club, Event, EventNotificationLog } from '../types';
 
 type EventManagementProps = {
   clubs: Club[];
@@ -113,6 +115,17 @@ function statusTone(ev: Event): string {
   return 'neutral';
 }
 
+function logBadge(log?: EventNotificationLog): { label: string; tone: string } | null {
+  if (!log) return null;
+  if (log.status === 'sent') return { label: `Emails sent (${log.sent_count})`, tone: 'success' };
+  if (log.status === 'partial') {
+    return { label: `Partial emails (${log.sent_count}/${log.recipient_count})`, tone: 'warning' };
+  }
+  if (log.status === 'failed') return { label: 'Email failed', tone: 'danger' };
+  if (log.status === 'processing') return { label: 'Sending emails…', tone: 'neutral' };
+  return { label: 'No student recipients', tone: 'neutral' };
+}
+
 export function EventManagementSection({
   clubs,
   defaultClubId,
@@ -122,6 +135,7 @@ export function EventManagementSection({
   onEventsChanged,
 }: EventManagementProps) {
   const [events, setEvents] = useState<Event[]>([]);
+  const [logs, setLogs] = useState<Record<string, EventNotificationLog>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [qr, setQr] = useState<Record<string, string>>({});
@@ -133,11 +147,30 @@ export function EventManagementSection({
   );
   const [formError, setFormError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<Event | null>(null);
   const [deleting, setDeleting] = useState(false);
 
   const clubKey = clubs.map((c) => c.id).join(',');
+
+  async function fetchLogs(eventIds: string[]) {
+    if (!supabase || eventIds.length === 0) {
+      setLogs({});
+      return;
+    }
+    const { data, error: logErr } = await supabase
+      .from('event_notification_logs')
+      .select('*')
+      .in('event_id', eventIds);
+    if (!logErr && data) {
+      const map: Record<string, EventNotificationLog> = {};
+      for (const item of data as EventNotificationLog[]) {
+        map[item.event_id] = item;
+      }
+      setLogs(map);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -148,6 +181,7 @@ export function EventManagementSection({
       }
       if (!isAdmin && clubs.length === 0) {
         setEvents([]);
+        setLogs({});
         setLoading(false);
         return;
       }
@@ -169,7 +203,9 @@ export function EventManagementSection({
         setError(fetchErr.message);
         setEvents([]);
       } else {
-        setEvents((data as Event[]) || []);
+        const rows = (data as Event[]) || [];
+        setEvents(rows);
+        await fetchLogs(rows.map((r) => r.id));
       }
       setLoading(false);
     }
@@ -200,6 +236,32 @@ export function EventManagementSection({
       active = false;
     };
   }, [events]);
+
+  async function triggerPublishedEmail(eventId: string, baseMessage: string) {
+    if (!supabase) return;
+    try {
+      const { data, error: fnErr } = await supabase.functions.invoke('event-published-email', {
+        body: { event_id: eventId },
+      });
+      await fetchLogs(events.map((e) => e.id).includes(eventId) ? events.map((e) => e.id) : [...events.map((e) => e.id), eventId]);
+      if (fnErr || !data?.ok) {
+        const reason = data?.error || fnErr?.message || 'Email provider not configured.';
+        onToast(`${baseMessage} Email notifications not sent: ${reason}`);
+        return;
+      }
+      if (data.already_sent) {
+        onToast(baseMessage);
+        return;
+      }
+      if (data.status === 'skipped') {
+        onToast(`${baseMessage} No registered student email recipients found.`);
+        return;
+      }
+      onToast(`${baseMessage} Sent email alert to ${data.sent_count} student${data.sent_count === 1 ? '' : 's'}.`);
+    } catch {
+      onToast(`${baseMessage} Email notifications could not be sent.`);
+    }
+  }
 
   function openCreate() {
     setEditing(null);
@@ -250,6 +312,20 @@ export function EventManagementSection({
       }
     }
 
+    const regUrlTrimmed = form.registration_url.trim();
+    const safeRegUrl = regUrlTrimmed ? safeHttpUrl(regUrlTrimmed) : null;
+    if (regUrlTrimmed && !safeRegUrl) {
+      setFormError('Enter a valid registration URL starting with https:// or http://.');
+      return;
+    }
+
+    const posterTrimmed = form.poster_url.trim();
+    const safePosterUrl = posterTrimmed ? safeHttpUrl(posterTrimmed) : null;
+    if (posterTrimmed && !safePosterUrl) {
+      setFormError('Enter a valid event image URL starting with https:// or http://.');
+      return;
+    }
+
     const payload = {
       club_id: form.club_id,
       title: form.title.trim(),
@@ -259,8 +335,8 @@ export function EventManagementSection({
       starts_at: new Date(form.starts_at).toISOString(),
       ends_at: new Date(form.ends_at).toISOString(),
       venue: form.venue.trim(),
-      poster_url: form.poster_url.trim() || null,
-      registration_url: form.registration_url.trim() || null,
+      poster_url: safePosterUrl,
+      registration_url: safeRegUrl,
       registration_opens_at: form.registration_opens_at
         ? new Date(form.registration_opens_at).toISOString()
         : null,
@@ -276,6 +352,7 @@ export function EventManagementSection({
     setSaving(true);
     try {
       if (editing) {
+        const wasPublished = editing.status === 'published';
         const { data, error: updateErr } = await supabase
           .from('events')
           .update({ ...payload, updated_at: new Date().toISOString() })
@@ -284,12 +361,19 @@ export function EventManagementSection({
           .single();
         if (updateErr) throw updateErr;
         const updated = data as Event;
-        setEvents((prev) =>
-          prev
-            .map((x) => (x.id === updated.id ? updated : x))
-            .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at))
-        );
-        onToast('Event updated.');
+        const nextEvents = events
+          .map((x) => (x.id === updated.id ? updated : x))
+          .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at));
+        setEvents(nextEvents);
+        setModalOpen(false);
+        setEditing(null);
+        onEventsChanged?.();
+
+        if (!wasPublished && updated.status === 'published') {
+          await triggerPublishedEmail(updated.id, 'Event published.');
+        } else {
+          onToast('Event updated.');
+        }
       } else {
         const { data, error: insertErr } = await supabase
           .from('events')
@@ -317,22 +401,34 @@ export function EventManagementSection({
             );
           }
         }
-        setEvents((prev) =>
-          [...prev, created].sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at))
+        const nextEvents = [...events, created].sort(
+          (a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at)
         );
-        onToast(
-          created.status === 'published'
-            ? 'Event published and QR code generated.'
-            : 'Event created.'
-        );
+        setEvents(nextEvents);
+        setModalOpen(false);
+        setEditing(null);
+        onEventsChanged?.();
+
+        if (created.status === 'published') {
+          await triggerPublishedEmail(created.id, 'Event published.');
+        } else {
+          onToast('Draft event saved.');
+        }
       }
-      setModalOpen(false);
-      setEditing(null);
-      onEventsChanged?.();
     } catch (err: any) {
       setFormError(err.message || 'Could not save event.');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleRetryEmail(ev: Event) {
+    if (retryingId) return;
+    setRetryingId(ev.id);
+    try {
+      await triggerPublishedEmail(ev.id, 'Email retry completed.');
+    } finally {
+      setRetryingId(null);
     }
   }
 
@@ -398,6 +494,8 @@ export function EventManagementSection({
             const clubName =
               ev.clubs?.name || clubs.find((c) => c.id === ev.club_id)?.name || 'Club';
             const statusLabel = eventStatus(ev);
+            const log = logs[ev.id];
+            const mailBadge = ev.status === 'published' ? logBadge(log) : null;
             return (
               <div className="manage-event-row" key={ev.id}>
                 <div className="manage-event-main">
@@ -407,6 +505,15 @@ export function EventManagementSection({
                       <i />
                       {statusLabel}
                     </span>
+                    {mailBadge && (
+                      <span
+                        className={'pill ' + mailBadge.tone}
+                        title={log?.error_message || undefined}
+                      >
+                        <Mail size={10} />
+                        {mailBadge.label}
+                      </span>
+                    )}
                   </div>
                   <div className="manage-event-meta">
                     <span>{clubName}</span>
@@ -423,6 +530,18 @@ export function EventManagementSection({
                   </div>
                 </div>
                 <div className="manage-event-actions">
+                  {ev.status === 'published' && (!log || log.status === 'failed' || log.status === 'partial') && (
+                    <button
+                      type="button"
+                      className="button button-outline button-small"
+                      onClick={() => handleRetryEmail(ev)}
+                      disabled={retryingId === ev.id}
+                      title={log?.error_message || 'Send student email notification'}
+                    >
+                      <RefreshCw size={13} />{' '}
+                      {retryingId === ev.id ? 'Sending…' : log ? 'Retry email' : 'Send email'}
+                    </button>
+                  )}
                   {ev.status === 'published' && qr[ev.id] && (
                     <>
                       <a
@@ -583,8 +702,8 @@ export function EventManagementSection({
                       })
                     }
                   >
-                    <option value="published">Published</option>
-                    <option value="draft">Draft</option>
+                    <option value="published">Published (notifies students)</option>
+                    <option value="draft">Draft (no notifications)</option>
                     <option value="cancelled">Cancelled</option>
                   </select>
                 </label>
